@@ -86,7 +86,7 @@ function unsupported(support: WebSerialSupport): ConnectError {
 }
 
 interface SerialPortLike {
-  open(options: { baudRate: number }): Promise<void>;
+  open(options: { baudRate: number; bufferSize?: number }): Promise<void>;
   close(): Promise<void>;
   readable: ReadableStream<Uint8Array> | null;
   writable: WritableStream<Uint8Array> | null;
@@ -249,6 +249,9 @@ export async function findSerialWay(serviceId: string): Promise<SerialWay | null
   }
 }
 
+/** Small enough to force one-packet-at-a-time TX backpressure on the Web Serial data pipe. */
+export const WEB_SERIAL_PIPE_BYTES = 236;
+
 /**
  * Opens a Bluetooth Classic RFCOMM channel directly from Chrome/Edge desktop
  * using the Web Serial Bluetooth RFCOMM API (Chrome 117+).
@@ -256,6 +259,7 @@ export async function findSerialWay(serviceId: string): Promise<SerialWay | null
 export class WebSerialTransport implements ByteTransport {
   readonly kind = "webserial" as const;
   readonly name: string;
+  readonly writePipeCapacity = WEB_SERIAL_PIPE_BYTES;
   private port: SerialPortLike;
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
@@ -263,6 +267,8 @@ export class WebSerialTransport implements ByteTransport {
   private discListeners = new Set<() => void>();
   private _connected = false;
   private closing = false;
+  /** Bytes written into the current Web Serial TX data pipe since it was opened/reset. */
+  private txPipeOffset = 0;
   /** This transport let go of its port. A later session may have reopened the same port object. */
   private portReleased = false;
 
@@ -303,7 +309,13 @@ export class WebSerialTransport implements ByteTransport {
     let lastErr: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        await port.open({ baudRate: 115200 });
+        // Chrome's Web Serial uses a Mojo data pipe whose consumer (SerialPortImpl::WriteToPort)
+        // reads only the contiguous span of the circular ring. A small ring gives real TX
+        // backpressure: writer.write() resolves only when the previous packet was consumed by
+        // the OS write. FOT splits its 512-byte blocks so each non-final packet ends exactly at
+        // the ring end, keeping every packet contiguous and making two packets impossible to
+        // coalesce into one RFCOMM write while the earbuds are slow to accept data.
+        await port.open({ baudRate: 115200, bufferSize: WEB_SERIAL_PIPE_BYTES });
         return;
       } catch (e) {
         lastErr = e;
@@ -447,6 +459,28 @@ export class WebSerialTransport implements ByteTransport {
     return () => this.discListeners.delete(cb);
   }
 
+  writePipeOffset(): number {
+    return this.txPipeOffset;
+  }
+
+  /**
+   * Replace the TX data pipe with an empty one while keeping the RFCOMM port open.
+   *
+   * Aborting the WritableStream makes the browser flush its transmit pipe and drop the
+   * old producer; the next access to `port.writable` creates a fresh data pipe whose ring
+   * starts at offset 0 again. Call only when the pipe is drained (e.g. after a reply).
+   */
+  resetWritePipe(): Promise<void> {
+    const task = this.writeChain.then(async () => {
+      const stream = this.port.writable;
+      if (!this._connected || !stream) throw new StudioError("connect2.errLinkLost");
+      await stream.abort();
+      this.txPipeOffset = 0;
+    });
+    this.writeChain = task.catch(() => {});
+    return task;
+  }
+
   write(data: Uint8Array): Promise<void> {
     if (!this._connected || !this.port.writable) {
       return Promise.reject(new StudioError("connect2.errLinkLost"));
@@ -456,6 +490,7 @@ export class WebSerialTransport implements ByteTransport {
       const writer = this.port.writable.getWriter();
       try {
         await writer.write(data);
+        this.txPipeOffset = (this.txPipeOffset + data.length) % this.writePipeCapacity;
       } finally {
         writer.releaseLock();
       }

@@ -82,6 +82,7 @@ export const CHIPSET_NAME: Record<Chipset, string> = {
 class LeasedTransport implements ByteTransport {
   readonly kind: ByteTransport["kind"];
   readonly name: string;
+  readonly writePipeCapacity?: number;
   private offs = new Set<() => void>();
 
   constructor(
@@ -90,6 +91,7 @@ class LeasedTransport implements ByteTransport {
   ) {
     this.kind = inner.kind;
     this.name = inner.name;
+    this.writePipeCapacity = inner.writePipeCapacity;
     this.track(inner.onData((chunk) => echo.noteReceived(chunk)));
   }
 
@@ -116,6 +118,16 @@ class LeasedTransport implements ByteTransport {
   write(data: Uint8Array): Promise<void> {
     this.echo.noteSent(data);
     return this.inner.write(data);
+  }
+
+  writePipeOffset(): number {
+    return this.inner.writePipeOffset?.() ?? 0;
+  }
+
+  resetWritePipe(): Promise<void> {
+    const reset = this.inner.resetWritePipe;
+    if (!reset) return Promise.reject(new Error("resetWritePipe unsupported"));
+    return reset.call(this.inner);
   }
 
   release(): void {

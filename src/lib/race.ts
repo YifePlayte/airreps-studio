@@ -93,6 +93,12 @@ export interface ByteTransport {
   onDisconnect(cb: () => void): () => void;
   write(data: Uint8Array): Promise<void>;
   close(): Promise<void>;
+  /** Web Serial only: capacity of the TX data pipe ring in bytes. */
+  readonly writePipeCapacity?: number;
+  /** Web Serial only: TX data pipe ring offset, tracked across writes. */
+  writePipeOffset?(): number;
+  /** Web Serial only: replace the TX data pipe with an empty one (offset 0). */
+  resetWritePipe?(): Promise<void>;
 }
 
 export interface PacketLogEntry {

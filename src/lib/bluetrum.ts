@@ -829,8 +829,17 @@ export class BluetrumClient {
     });
   }
 
-  /** Unlock Bluetrum standalone FOT mode (`CC AA 55 EE 12 19 E4`) and reset rolling sequence. */
+  /**
+   * Unlock Bluetrum standalone FOT mode (`CC AA 55 EE 12 19 E4`) and reset rolling sequence.
+   *
+   * QUEN/BT895X firmware (MOONDROP ZZZ-ANGELS-OWS) keeps its `fot_sta` and remote sequence
+   * latched across a second auth magic on the same SPP link, so re-authing before an update
+   * after `probeFotInfo()` leaves the host's seq back at 0 while the earbuds expect 1, and the
+   * preflight `0x92` is dropped with FOT_ERR_SEQ. Auth is per SPP connection: once unlocked,
+   * keep the existing rolling sequence instead of resending the magic.
+   */
   async unlockFot(): Promise<void> {
+    if (this.fotUnlocked) return;
     await this.enqueue(async () => {
       this.rxBuf = new Uint8Array(0);
       await this.sendRaw(BLUETRUM_FOT_AUTH_MAGIC, "FOT auth magic");

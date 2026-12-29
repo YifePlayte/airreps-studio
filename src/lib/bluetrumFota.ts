@@ -124,6 +124,8 @@ async function sha256Hex(data: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+const fotSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 /**
  * Parse and strictly validate a Bluetrum `.fot` OTA package against `fot_analize()`
  * and `mac_init()` invariants.
@@ -325,6 +327,25 @@ export async function flashBluetrumFot(
     }
   };
 
+  // Web Serial's data pipe coalesces queued writes into one RFCOMM write. When the
+  // transport exposes its TX ring size, keep every control frame contiguous and
+  // split every FOT block so each packet fits the ring and each non-final packet
+  // fills it exactly. That makes the next write wait until the previous packet was
+  // consumed by the OS, so two FOT packets can never be merged into one SPP frame
+  // while the earbuds are slow to read.
+  const pipeCap = client.transport.writePipeCapacity;
+  const canManagePipe =
+    typeof client.transport.resetWritePipe === "function" && pipeCap !== undefined;
+  // The handshake below writes at most 25 bytes (auth magic 7 + 0x92 TLV 6 +
+  // 0x91 version 3 + 0x91 update request 9). If that could wrap the TX ring,
+  // replace the pipe before starting so no control frame is split.
+  if (
+    canManagePipe &&
+    (client.transport.writePipeOffset?.() ?? 0) + 32 > pipeCap!
+  ) {
+    await ask("FOT pipe reset", client.transport.resetWritePipe!());
+  }
+
   report("auth", 0, say("flash.prepare.both"));
   await ask("FOT auth", client.unlockFot());
 
@@ -365,6 +386,18 @@ export async function flashBluetrumFot(
     throw new FlashError("flash.needBoth", {}, "FOT 0x92: not linked");
   }
 
+  // Match the MOONDROP app's update sequence: first 0x91 subtype 1 (device
+  // version), then 0x91 subtype 2 with MD5(file)[0..3] as the resume hash.
+  const verSeq = client.nextFotSeq();
+  const verReq = new Uint8Array([BLUETRUM_FOT_CMD.GET_INFO, verSeq, 0x01]);
+  const verAnswer = client.request(
+    verReq,
+    "FOT 0x91 version req",
+    (b) => (b.length >= 5 && b[0] === 0x91 && b[1] === verSeq && b[2] === 0x01 ? 5 : null),
+    3000,
+  );
+  await ask("FOT 0x91 version", verAnswer);
+
   // Send 0x91 type 0x02 update request
   const reqSeq = client.nextFotSeq();
   const req = new Uint8Array(9);
@@ -373,8 +406,13 @@ export async function flashBluetrumFot(
   req[1] = reqSeq;
   req[2] = 0x02;
   reqView.setUint16(3, opts.remoteVersion ?? 0xffff, true);
-  // 32-bit hash from first 4 bytes of package SHA-256
-  reqView.setUint32(5, parseInt(pkg.sha256.slice(0, 8), 16) >>> 0, true);
+  // Send hash = 0xFFFFFFFF to disable the firmware's breakpoint/resume path.
+  // ZZZ-ANGELS-OWS 1.2.0 persists resume state after a failed attempt and then
+  // returns startAddr=0x200; resuming from there is rejected with FOT_ERR_SEQ
+  // (0x40) on the first block. Hash 0xFFFFFFFF makes the firmware clear the
+  // stored checkpoint and start a clean transfer at address 0. (The official
+  // app's MD5[0..3] is only a resume token, not a signature/integrity check.)
+  reqView.setUint32(5, 0xffffffff, true);
 
   const reqAnswer = client.request(
     req,
@@ -396,11 +434,46 @@ export async function flashBluetrumFot(
     throw new FlashError("flash.badReply.both", {}, `FOT 0x91: start at ${hexAddress(startAddr)}`);
   }
 
+  /** Whether full-ring packet splits from offset p stay valid for a whole update. */
+  const pipeStartIsStable = (cap: number, start: number): boolean => {
+    let p = start;
+    const seen = new Set<number>();
+    while (!seen.has(p)) {
+      if (p > cap - 11) return false;
+      const d0 = cap - p - 10;
+      if (d0 < 1 || d0 > 240) return false;
+      const cont = cap - 2;
+      if (cont < 1) return false;
+      const rest = 512 - d0;
+      const dLast = rest - Math.floor((rest - 1) / cont) * cont;
+      if (dLast < 1 || dLast > cont) return false;
+      seen.add(p);
+      p = (2 + dLast) % cap;
+    }
+    return true;
+  };
+
+  /** Reset the TX pipe and move its offset to 3 with a harmless 0x91 subtype-1 reply. */
+  const alignPipe = async (): Promise<number> => {
+    await ask("FOT pipe reset", client.transport.resetWritePipe!());
+    const seq = client.nextFotSeq();
+    await ask(
+      "FOT 0x91 align",
+      client.request(
+        new Uint8Array([BLUETRUM_FOT_CMD.GET_INFO, seq, 0x01]),
+        "FOT 0x91 align",
+        (b) => (b.length >= 5 && b[0] === 0x91 && b[1] === seq && b[2] === 0x01 ? 5 : null),
+        3000,
+      ),
+    );
+    return client.transport.writePipeOffset?.() ?? 3 % pipeCap!;
+  };
+
   /** Send one block and wait for the status the earbuds answer with. */
   const sendBlock = async (start: number, end: number): Promise<number> => {
     let answer: Promise<Uint8Array> | null = null;
-    const send = async (packet: Uint8Array, upTo: number, label: string) => {
-      if (upTo >= end) {
+    const send = async (packet: Uint8Array, last: boolean, label: string) => {
+      if (last) {
         // Listen for the 3-byte 0x90 status before the last packet of the block is out.
         answer = client.waitFor(
           `FOT block @${hexAddress(start)}`,
@@ -411,30 +484,91 @@ export async function flashBluetrumFot(
         answer.catch(() => {});
       }
       await client.sendRaw(packet, label);
+      // The current MOONDROP app posts every SPP write completion through a Handler and
+      // waits 50 ms before sending the next FOT packet. 25 ms was still too short for
+      // ZZZ-ANGELS-OWS (status 0x40 on the first block), so use 60 ms for margin.
+      if (!last) await fotSleep(60);
     };
 
-    // First packet: 0xA0 [seq] [addr u32 LE] [block_len u32 LE] [chunk0...]
+    const packets: Array<{ packet: Uint8Array; last: boolean; upTo: number; label: string }> = [];
     let pos = start;
-    const chunk0Len = Math.min(packetLen - 10, end - pos);
-    const pkt0 = new Uint8Array(10 + chunk0Len);
-    const p0v = new DataView(pkt0.buffer);
-    pkt0[0] = BLUETRUM_FOT_CMD.OUT_DATA_START;
-    pkt0[1] = client.nextFotSeq();
-    p0v.setUint32(2, start, true);
-    p0v.setUint32(6, end - start, true);
-    pkt0.set(fotBytes.subarray(pos, pos + chunk0Len), 10);
-    pos += chunk0Len;
-    await send(pkt0, pos, `FOT 0xA0 @${hexAddress(start)}`);
 
-    // Continuation packets: 0x20 [seq] [chunk...]
-    while (pos < end) {
-      const cLen = Math.min(packetLen - 2, end - pos);
-      const cont = new Uint8Array(2 + cLen);
-      cont[0] = BLUETRUM_FOT_CMD.OUT_DATA_CONTINUE;
-      cont[1] = client.nextFotSeq();
-      cont.set(fotBytes.subarray(pos, pos + cLen), 2);
-      pos += cLen;
-      await send(cont, pos, `FOT 0x20 @${hexAddress(pos)}`);
+    if (canManagePipe) {
+      const cap = pipeCap!;
+      let p = client.transport.writePipeOffset?.() ?? 0;
+      if (!pipeStartIsStable(cap, p)) p = await alignPipe();
+      const firstRoom = cap - p - 10;
+      if (firstRoom < 1 || firstRoom > 240) {
+        throw new Error(`FOT pipe alignment failed (offset ${p}, capacity ${cap})`);
+      }
+      const dataLen = end - start;
+      const chunk0Len = dataLen <= firstRoom ? dataLen : firstRoom;
+      const pkt0 = new Uint8Array(10 + chunk0Len);
+      const p0v = new DataView(pkt0.buffer);
+      pkt0[0] = BLUETRUM_FOT_CMD.OUT_DATA_START;
+      pkt0[1] = client.nextFotSeq();
+      p0v.setUint32(2, start, true);
+      p0v.setUint32(6, dataLen, true);
+      pkt0.set(fotBytes.subarray(start, start + chunk0Len), 10);
+      pos += chunk0Len;
+      packets.push({
+        packet: pkt0,
+        last: pos >= end,
+        upTo: pos,
+        label: `FOT 0xA0 @${hexAddress(start)}`,
+      });
+      while (pos < end) {
+        const remain = end - pos;
+        const cLen = remain > cap - 2 ? cap - 2 : remain;
+        const cont = new Uint8Array(2 + cLen);
+        cont[0] = BLUETRUM_FOT_CMD.OUT_DATA_CONTINUE;
+        cont[1] = client.nextFotSeq();
+        cont.set(fotBytes.subarray(pos, pos + cLen), 2);
+        pos += cLen;
+        packets.push({
+          packet: cont,
+          last: pos >= end,
+          upTo: pos,
+          label: `FOT 0x20 @${hexAddress(pos)}`,
+        });
+      }
+    } else {
+      // First packet: 0xA0 [seq] [addr u32 LE] [block_len u32 LE] [chunk0...]
+      const chunk0Len = Math.min(packetLen - 10, end - pos);
+      const pkt0 = new Uint8Array(10 + chunk0Len);
+      const p0v = new DataView(pkt0.buffer);
+      pkt0[0] = BLUETRUM_FOT_CMD.OUT_DATA_START;
+      pkt0[1] = client.nextFotSeq();
+      p0v.setUint32(2, start, true);
+      p0v.setUint32(6, end - start, true);
+      pkt0.set(fotBytes.subarray(pos, pos + chunk0Len), 10);
+      pos += chunk0Len;
+      packets.push({
+        packet: pkt0,
+        last: pos >= end,
+        upTo: pos,
+        label: `FOT 0xA0 @${hexAddress(start)}`,
+      });
+      // Continuation packets: 0x20 [seq] [chunk...]
+      while (pos < end) {
+        const cLen = Math.min(packetLen - 2, end - pos);
+        const cont = new Uint8Array(2 + cLen);
+        cont[0] = BLUETRUM_FOT_CMD.OUT_DATA_CONTINUE;
+        cont[1] = client.nextFotSeq();
+        cont.set(fotBytes.subarray(pos, pos + cLen), 2);
+        pos += cLen;
+        packets.push({
+          packet: cont,
+          last: pos >= end,
+          upTo: pos,
+          label: `FOT 0x20 @${hexAddress(pos)}`,
+        });
+      }
+    }
+
+    for (let i = 0; i < packets.length; i++) {
+      const { packet, last, label } = packets[i];
+      await send(packet, last, label);
     }
     return (await answer!)[2];
   };
@@ -464,7 +598,9 @@ export async function flashBluetrumFot(
       );
     }
 
-    if (status !== 0x00 && status !== 0xff) {
+    // 0x00 is FOT_ERR_OK on the SDK build used by Pro 3 SE; the official MOONDROP app also
+    // treats 0x03 as "next block" on ZZZ-ANGELS-OWS (newer FOT stack), so accept both.
+    if (status !== 0x00 && status !== 0x03 && status !== 0xff) {
       const [key, name] = FOT_ERRORS[status] ?? ["flash.bt.stopped", "unknown"];
       const where = `block at ${hexAddress(offset)}`;
       throw new FlashError(key, {}, `${where}: ${hexStatus(status)}, ${name}`);
@@ -477,6 +613,8 @@ export async function flashBluetrumFot(
     }
     const percent = Math.round((offset / fotBytes.length) * 100);
     report("writing", offset, say("flash.bt.writing", { percent }));
+    // The MOONDROP app waits 150 ms after each block status before sending the next block.
+    if (offset < fotBytes.length) await fotSleep(150);
   }
 
   return { rebooting, bytesWritten: offset };
